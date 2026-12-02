@@ -6,7 +6,7 @@ import complex
 import gromacs
 import membrane
 import protein
-import queue
+import pymem_queue as queue
 import settings
 import forcefield_defaults
 
@@ -197,7 +197,7 @@ class Run(object):
                 os.rename(entry, backup_file)
                 self.logger.debug(f'Backup: {entry} to {backup_file}')
 
-            if entry.startswith("ligpargenInput_") or entry.startswith("ligpargenOutput_"):
+            if entry.startswith(("ligpargenInput_", "ligpargenOutput_", "openffInput_", "openffOutput_")):
                 dirs_to_unlink.append(entry)
 
             if entry in ["Rmin", "eq", "eqProd", "finalOutput"]:

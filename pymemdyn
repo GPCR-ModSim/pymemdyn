@@ -42,8 +42,8 @@ if __name__ == "__main__":
     
     parser.add_argument('--lc',
                         dest = "ligand_charge",
-                        help = "Charge of ligands for ligpargen (when itp file should be \
-            generated). If multiple ligands are present, give a comma-delimited list.")
+                        help = "Charge of ligands, used for parametrization (LigParGen for OPLS, \
+            OpenFF for AMBER). If multiple ligands are present, give a comma-delimited list.")
 
     parser.add_argument('-w','--waters',
                         dest = "waters",
@@ -97,7 +97,7 @@ if __name__ == "__main__":
     parser.add_argument('--ligandFF',
                         dest = "ligandforcefield",
                         default = "",
-                        help = "Ligand parametrization. Currently, only supports parametrization with LigParGen for OPLS forcefields. For AMBER and CHARMM, you must provide the .itp and .ff files")
+                        help = "Ligand parametrization. Currently, only supports parametrization with LigParGen for OPLS forcefields, and OpenFF for AMBER forcefields. Default options must be used")
 
     args = parser.parse_args()
 
@@ -117,6 +117,8 @@ if __name__ == "__main__":
         args.lipidforcefield = ff_defaults["lipidff"]
     if not args.ligandforcefield:
         args.ligandforcefield = ff_defaults["ligandff"]
+    if (args.ligandforcefield == "ligpargen") != (ff_defaults["ligandff"] == "ligpargen"):
+        parser.error(f'--ligandFF {args.ligandforcefield} cannot be used with --proteinFF {args.proteinforcefield} (default: {ff_defaults["ligandff"]}).') # Forces the default option for ligandFF
     if args.repo_dir == settings.TEMPLATES_DIR or not args.repo_dir:
         args.repo_dir = ff_defaults["templates_dir"]
 

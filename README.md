@@ -32,6 +32,18 @@ Testing was done using LigParGen v2.1 using BOSS5.0.
 
 Pymemdyn can also be used without ligpargen installation, but then .itp files containing the parameters for the ligand and the allosteric should be provided in the same folder as their respective .pdb's.
 
+**OpenFF (AMBER ligands)**  
+With `--proteinFF amber14sb`, ligand .itp files are generated using the OpenForceField (openff-2.3.0.offxml) instead of LigParGen. Install it in a separate conda environment:
+
+        mamba create -n pymemdyn_amber -c conda-forge python=3.12 openff-toolkit-base openff-interchange openff-nagl openff-nagl-models openff-forcefields rdkit
+
+Activate this environment (`conda activate pymemdyn_amber`) before running pymemdyn with AMBER, inside your bash script if you use one.
+Give the ligand charge with `--lc` if it is not neutral (for example `--lc -1`). The ligand PDB should include hydrogens. If it doesn't, RDKit adds them. You can check the resulting molecule in the log.
+
+Testing was done using openff-toolkit 0.19.0, openff-interchange 0.5.5 and RDKit 2026.09.
+
+Pymemdyn can also be used without OpenFF installed, but then the ligand's .itp and .ff files have to be provided in the same folder as its .pdb.
+
 **BioPython**
 BioPython is used to parse the provided PDB-files. You can install this package as follows:
 

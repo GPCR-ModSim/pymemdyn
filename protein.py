@@ -12,13 +12,6 @@ import checks
 protein_logger = logging.getLogger('pymemdyn.protein')
 
 try:
-    import ligpargen.ligpargen
-except:
-    protein_logger.warning("""!! WARNING !! : No installation of ligpargen was found. 
-          itp files for ligands cannot be automatically generated and must be provided 
-          manually.""")
-
-try:
     from rdkit import Chem
     from rdkit.Chem import AllChem
     from rdkit.Chem import PDBWriter
@@ -317,9 +310,14 @@ class CalculateLigandParameters(object):
                    self.logger.info(f'Ligand parameter file {lig}.ff not found.')
                    if os.path.exists(lig + ".itp") == False:
                        self.logger.info(f'Ligand parameter file {lig}.itp not found.')
-                       self.logger.info('Ligand parameter files will be generated with Ligpargen.')
-                       CalculateLigandParameters.create_itp(self, lig, charge)
-                CalculateLigandParameters.lpg2pmd(self, lig, index)
+                       if self.ligandforcefield == "ligpargen":
+                           self.logger.info('Ligand parameter files will be generated with Ligpargen.')
+                           CalculateLigandParameters.create_itp(self, lig, charge)
+                       else:
+                           self.logger.info(f'Ligand parameter files will be generated with OpenFF ({self.ligandforcefield}).')
+                           CalculateLigandParameters.create_itp_openff(self, lig, charge)
+                type_prefix = "opls_" if self.ligandforcefield == "ligpargen" else f"{lig}_"
+                CalculateLigandParameters.lpg2pmd(self, lig, index, type_prefix)
 
     def create_itp(self, ligand: str, charge: int) -> None:
         """Call ligpargen to create gromacs itp file and corresponding openmm
@@ -335,6 +333,14 @@ class CalculateLigandParameters(object):
         Writes itp file and new pdf file to current dir. old pdb is saved in dir ligpargenInput. 
         unneccessary ligpargen output is saved in dir ligpargenOutput.
         """
+        try:
+            import ligpargen.ligpargen as lpg
+        except ImportError:
+            message = (f'!! WARNING !! : No installation of ligpargen was found, so the itp file of {ligand} '
+                       f'cannot be generated automatically. Please provide {ligand}.itp manually.')
+            self.logger.warning(message)
+            raise ImportError(message)
+
         workdir = 'ligpargenOutput_' + ligand
         if os.path.exists(workdir):
             shutil.rmtree(workdir)
@@ -343,12 +349,11 @@ class CalculateLigandParameters(object):
         inputdir = 'ligpargenInput_' + ligand
         if os.path.exists(inputdir):
             shutil.rmtree(inputdir)
-            self.logger.debug(f'Removed {inputdir}')  
+            self.logger.debug(f'Removed {inputdir}')
       
         pdb_lpg = CalculateLigandParameters.process_pdb(self, ligand, charge)
 
-        try: 
-            import ligpargen.ligpargen as lpg
+        try:
             self.logger.info(f'Calculating ligand parameters for {ligand} using LigParGen. ifile: {pdb_lpg}')
             mol = lpg.LigParGen(
                 ifile=pdb_lpg, 
@@ -371,54 +376,239 @@ class CalculateLigandParameters(object):
         os.rename(workdir+'/'+ligand+'.openmm.pdb', ligand+'.pdb')
 
         return
+
+    def create_itp_openff(self, ligand: str, charge: int) -> None:
+        """OpenFF equivalent of create_itp: writes {ligand}.itp and H-complete {ligand}.pdb.
+        Original pdb is saved in openffInput_<lig>, raw OpenFF output in openffOutput_<lig>."""
+        workdir = 'openffOutput_' + ligand
+        if os.path.exists(workdir):
+            shutil.rmtree(workdir)
+        inputdir = 'openffInput_' + ligand
+        if os.path.exists(inputdir):
+            shutil.rmtree(inputdir)
+
+        pdb_off = CalculateLigandParameters.process_pdb(self, ligand, charge)
+        sdf_off = pdb_off[:-4] + '.sdf'      # same atoms as pdb_off, with bond orders (written by process_pdb)
+
+        try:
+            from openff.toolkit import Molecule, ForceField
+            rdmol = Chem.MolFromMolFile(sdf_off, removeHs=False)
+            Chem.AssignStereochemistryFrom3D(rdmol)
+            names = [line[12:16].strip() for line in open(pdb_off) if line.startswith(("ATOM", "HETATM"))]
+            mol = Molecule.from_rdkit(rdmol, allow_undefined_stereo=True, hydrogens_are_explicit=True)
+            for atom, name in zip(mol.atoms, names):
+                atom.name = name    # keep PDB atom names
+            mol.name = ligand     # atom types become <ligand>_N
+            self.logger.info(f'{ligand} perceived as {Chem.MolToSmiles(Chem.RemoveHs(rdmol))}')
+            interchange = ForceField(self.ligandforcefield).create_interchange(mol.to_topology())
+            self.logger.info(f'Calculated ligand parameters for {ligand} using {self.ligandforcefield}.')
+        except Exception as e:
+            self.logger.warning(f'OpenFF unable to calculate ligand parameters for {ligand}: {e}')
+            raise
+
+        os.mkdir(workdir)
+        interchange.to_top(workdir + '/' + ligand + '.top')
+        os.rename(sdf_off, workdir + '/' + sdf_off)
+
+        # Only save necessary files
+        os.mkdir(inputdir)
+        os.rename(f'{ligand}.pdb', inputdir+'/'+f'{ligand}.pdb')
+        os.rename(workdir+'/'+ligand+'.top', ligand+'.itp')
+        os.rename(pdb_off, ligand+'.pdb')
+        return
    
     def process_pdb(self, ligand, charge):
+        """Write {ligand}_lpg.pdb: the ligand with all hydrogens, in its position in {ligand}.pdb.
+        For OpenFF, {ligand}_lpg.sdf (same atoms and order, with bond orders) is also written.
+
+            1. The ligand is {ligand}.pdb, extracted from the complex (one copy).
+            2. If {ligand}.pdb already has hydrogens, they are used as they are. RDKit perceives the bond
+               orders from the hydrogens and the charge, which checks that no hydrogens are missing; OpenFF
+               uses these bond orders, LigParGen gets {ligand}.pdb as it is and perceives them itself.
+            3. Otherwise, the bond orders are taken from an SDF: {ligand}.sdf given by the user (LigParGen
+               also accepts {ligand}.mol2), which must have the charge stated by the user (--lc).
+               If no SDF is given, the SDF of the PDB-CCD database is used when {ligand} is a PDB ligand 
+               code (1-3 letters/digits), the ligand is neutral and the entry is the same molecule (needs internet access: 
+               if the PDB-CCD database cannot be reached, the run stops).
+            4. If neither is available and the ligand charge is zero, Open Babel predicts the bond orders
+               from the 3D structure (warning).
+        RDKit then adds the hydrogens (AddHs) to the ligand in its position in {ligand}.pdb.
+        The charge of the molecule must match the charge defined by the user (--lc).
+        """
+        openff = self.ligandforcefield != "ligpargen"
         pdbfile_lpg = f'{ligand}_lpg.pdb'
+        files = f'{ligand}.sdf' if openff else f'{ligand}.sdf/{ligand}.mol2'    # OpenFF does not accept MOL2
+        provide = f'Please provide {files} with the intended protonation state, or {ligand}.pdb with all hydrogens.'
+
+        def stop(message):
+            self.logger.warning(message)
+            raise ValueError(message)
+
+        # 1. Identify the ligand (extracted from the complex by System.split_system): one copy
+        atom_lines = [line for line in open(f'{ligand}.pdb') if line.startswith(('ATOM', 'HETATM'))]
+        if not atom_lines:
+            stop(f'No residue named {ligand} was found in the PDB complex. The ligand name (-l) must match '
+                 'the residue name in the PDB file exactly (case-sensitive).')
+        copies = sorted({line[21] + line[22:26].strip() for line in atom_lines})
+        if len(copies) > 1:
+            stop(f'{ligand} appears {len(copies)} times in the PDB complex (chain and residue number: '
+                 f'{", ".join(c.strip() for c in copies)}). PyMemDyn parametrizes one copy per ligand name: '
+                 'please give each copy its own residue name.')
         ref_molecule = Chem.MolFromPDBFile(f'{ligand}.pdb', removeHs=False)
-        
+        if ref_molecule is None:
+            stop(f'RDKit could not read {ligand}.pdb.')
+        heavy_molecule = Chem.RemoveAllHs(ref_molecule)
+
         has_hydrogens = CalculateLigandParameters.molecule_has_hydrogens(ref_molecule)
         self.logger.info(f"Molecule has explicit hydrogens: {has_hydrogens}")
+        self.logger.info(f'Charge of {ligand} was defined by the user as {charge}.')
 
-        if has_hydrogens == True:
-            writer = PDBWriter(pdbfile_lpg)
-            writer.write(ref_molecule)
-            writer.close()
+        # 2. Hydrogens already in {ligand}.pdb: used as they are
+        if has_hydrogens:
+            for ext in ('sdf', 'mol2'):
+                if os.path.exists(f'{ligand}.{ext}'):
+                    self.logger.info(f'{ligand}.pdb already has hydrogens, so {ligand}.{ext} is not used.')
 
-            return pdbfile_lpg
-        
-        else:
-            self.logger.info(f'Charge of {ligand} was defined by the user as {charge}.')
-            self.logger.warning('Hydrogens within Aromatic rings are likely to be incorrectly added. \
-                                For compounds with Aromatic rings rings we recommend using explicit hydrogens. ')
-            # TODO: protocol for AddHs of aromatic compounds
-            # TODO: protocol for AddHs of charged compounds
-            if charge == 0:
-                self.logger.info(f'Adding hydrogens to {ligand}.')
-                pdbfile_tmp = f'{ligand}_tmp.pdb'
-                tgt_molecule = Chem.AddHs(ref_molecule)
-                AllChem.ConstrainedEmbed(tgt_molecule, ref_molecule)
-                writer = PDBWriter(pdbfile_tmp)
-                writer.write(tgt_molecule)
+            # Bond orders from the hydrogens and the charge: needed by OpenFF, and for both force fields
+            # a check that no hydrogens are missing and that the charge (--lc) is right
+            from rdkit.Chem import rdDetermineBonds
+            tgt_molecule = Chem.MolFromPDBFile(f'{ligand}.pdb', removeHs=False, sanitize=False)
+            try:
+                rdDetermineBonds.DetermineBondOrders(tgt_molecule, charge=charge)
+                Chem.SanitizeMol(tgt_molecule)
+            except Exception as e:
+                stop(f'The hydrogens of {ligand}.pdb do not match its charge ({charge}): some hydrogens may be '
+                     f'missing, or the charge (--lc) may be wrong (RDKit: {e}). ' + provide)
+            self.logger.info(f'Bond orders of {ligand} perceived from its hydrogens: '
+                             f'{Chem.MolToSmiles(Chem.RemoveHs(tgt_molecule))}')
+
+            if not openff:
+                writer = PDBWriter(pdbfile_lpg)
+                writer.write(ref_molecule)
                 writer.close()
+                return pdbfile_lpg      # LigParGen gets {ligand}.pdb as it is and perceives the bond orders itself
 
-                pdbfile_lpg = f'{ligand}_lpg.pdb'
-                pdbfile_lpg_file = open(pdbfile_lpg, "w")
+        else:
+            def assign(template):
+                """Bond orders and charges of template copied onto the heavy atoms of {ligand}.pdb (None if they differ)."""
+                if template is None:
+                    return None
+                template = Chem.RemoveAllHs(template)
+                if template.GetNumAtoms() != heavy_molecule.GetNumAtoms():
+                    return None
+                try:
+                    return AllChem.AssignBondOrdersFromTemplate(template, heavy_molecule)
+                except ValueError:
+                    return None
 
-                with open(pdbfile_tmp, "r") as src:
-                    count=0              
-                    for line in src:
-                        if line.startswith("ATOM") or line.startswith("HETATM"):       
-                            if count == 0:
-                                count += 1
-                                res_nr = line[20:27]
-                            line = line[:17] + ligand + res_nr + line[27:]
-                        pdbfile_lpg_file.write(line)
-                pdbfile_lpg_file.close()
+            template, source = None, None
 
+            # 3. SDF given by the user (LigParGen also accepts MOL2), with the charge stated by the user (--lc)...
+            readers = [('sdf', Chem.MolFromMolFile)] + ([] if openff else [('mol2', Chem.MolFromMol2File)])
+            for ext, reader in readers:
+                if os.path.exists(f'{ligand}.{ext}'):
+                    source = f'{ligand}.{ext}'
+                    template = reader(source, removeHs=False)
+                    if template is not None and Chem.GetFormalCharge(template) != charge:
+                        stop(f'{source} and the stated charge (--lc) are not identical: {source} has a charge of '
+                             f'{Chem.GetFormalCharge(template)}, --lc is {charge}.')
+                    if assign(template) is None:
+                        stop(f'{source} could not be read or does not contain the same molecule as {ligand}.pdb.')
+                    break
+            if template is None and openff and os.path.exists(f'{ligand}.mol2'):
+                self.logger.warning(f'{ligand}.mol2 is not used: OpenFF only accepts {ligand}.sdf.')
+
+            # If no SDF file is given, SDF from the PDB-CCD database: neutral ligands with a PDB ligand code (needs internet access)
+            pdb_code = ligand.isalnum() and len(ligand) <= 3
+            if template is None and charge == 0 and pdb_code:
+                self.logger.info(f'No {files} given. Retrieving the SDF of {ligand} from the PDB-CCD database.')
+                ccd, reached = CalculateLigandParameters.ccd_template(self, ligand)
+                if not reached:     # e.g. run on a cluster node without internet access: no Open Babel
+                    stop(f'The PDB-CCD database could not be reached (no internet access?), so the SDF of '
+                         f'{ligand} could not be retrieved. ' + provide)
+                if assign(ccd) is not None:
+                    template, source = ccd, f'the PDB-CCD database ({ligand.upper()})'
+                else:
+                    self.logger.warning(f'{ligand} could not be found on the PDB-CCD database'
+                                        + (' (that entry is a different molecule).' if ccd is not None else '.'))
+
+            # 4. If SDF not given or found, Open Babel is used. (neutral ligands only)
+            if template is None and charge == 0:
+                warning = (f'No {files} given, and {ligand} '
+                           + ('is not on the PDB-CCD database. ' if pdb_code else
+                              'is not a PDB ligand code (1-3 letters/digits). '))
+                if openff:
+                    warning += f'Providing {ligand}.sdf is strongly recommended. '
+                self.logger.warning(warning + f'Open Babel will be used to predict the bond orders of {ligand}, '
+                                    'and the hydrogens will be added based on that prediction.')
+                template = CalculateLigandParameters.openbabel_template(self, heavy_molecule)
+                source = 'Open Babel'
+                if assign(template) is None:
+                    template = None
+
+            if template is None:
+                if charge != 0:
+                    stop(f'{ligand} is charged ({charge}), so its bond orders cannot be taken from the PDB-CCD '
+                         'database or Open Babel. ' + provide)
+                stop(f'PyMemDyn is not able to add hydrogens to {ligand}. ' + provide)
+            if Chem.GetFormalCharge(template) != charge:
+                stop(f'{source} gives {ligand} a charge of {Chem.GetFormalCharge(template)}, but its charge was '
+                     f'defined as {charge}. PyMemDyn cannot change protonation states. ' + provide)
+
+            # Bond orders from the SDF (or Open Babel), then RDKit adds the hydrogens
+            molecule = assign(template)
+            if source == 'Open Babel':
+                self.logger.warning(f'Bond orders of {ligand} were predicted by Open Babel and may be wrong. '
+                                    f'Please check the perceived molecule: {Chem.MolToSmiles(molecule)}')
             else:
-                self.logger.warning('PyMemDyn is not able to add hydrogens for charged molecules. Please provide a molecule file with hydrogens')
+                self.logger.info(f'Bond orders of {ligand} taken from {source}: {Chem.MolToSmiles(molecule)}')
+            self.logger.warning(f'{ligand}.pdb has no hydrogens. RDKit will add them using the bond '
+                                f'orders from {source}.')
+            tgt_molecule = Chem.AddHs(molecule, addCoords=True, addResidueInfo=True)
+            self.logger.info(f'Added {tgt_molecule.GetNumAtoms() - molecule.GetNumAtoms()} hydrogens to {ligand}.')
 
-            return pdbfile_lpg
+        # Write the ligand with hydrogens (one residue, named as in {ligand}.pdb); OpenFF also reads the SDF
+        res_nr = None
+        resname = f'{atom_lines[0][17:21].strip():>3}'     # columns 18-20, or 18-21 for 4-character names
+        with open(pdbfile_lpg, "w") as pdbfile_lpg_file:
+            for line in Chem.MolToPDBBlock(tgt_molecule).splitlines(keepends=True):
+                if line.startswith("ATOM") or line.startswith("HETATM"):
+                    if res_nr is None:
+                        res_nr = line[20:27]
+                    line = line[:17] + resname + res_nr[len(resname) - 3:] + line[27:]
+                pdbfile_lpg_file.write(line)
+        if openff:
+            Chem.MolToMolFile(tgt_molecule, f'{ligand}_lpg.sdf')
+
+        return pdbfile_lpg
+
+    def ccd_template(self, ligand):
+        """(molecule, reached): the molecule named {ligand} in the PDB-CCD database (None if it is not there),
+        and whether the database could be reached (False e.g. without internet access)."""
+        import urllib.request
+        import urllib.error
+        url = f'https://files.rcsb.org/ligands/download/{ligand.upper()}_ideal.sdf'
+        try:
+            with urllib.request.urlopen(url, timeout=10) as response:
+                return Chem.MolFromMolBlock(response.read().decode()), True
+        except urllib.error.HTTPError as e:
+            if e.code == 404:
+                return None, True
+            self.logger.info(f'PDB-CCD database error for {ligand}: {e}')
+            return None, False
+        except Exception as e:
+            self.logger.info(f'PDB-CCD database could not be reached for {ligand}: {e}')
+            return None, False
+
+    def openbabel_template(self, molecule):
+        """Bond orders guessed by Open Babel from the molecule's 3D geometry."""
+        try:
+            from openbabel import pybel
+        except ImportError:
+            self.logger.warning('No installation of OpenBabel was found.')
+            return None
+        obmol = pybel.readstring('pdb', Chem.MolToPDBBlock(molecule))
+        return Chem.MolFromMolBlock(obmol.write('mol'))
 
     def molecule_has_hydrogens(mol):
         """Check if the molecule has hydrogen atoms."""
@@ -427,9 +617,9 @@ class CalculateLigandParameters(object):
                 return True
         return False
 
-    def lpg2pmd(self, cofactor, index, *args, **kwargs):
+    def lpg2pmd(self, cofactor, index, type_prefix, *args, **kwargs):
         """
-        Converts LigParGen structure files to PyMemDyn input files.
+        Converts LigParGen/OpenFF structure files to PyMemDyn input files.
 
         Original files are stored as something_backup.pdb or something_backup.itp.
         """
@@ -453,12 +643,16 @@ class CalculateLigandParameters(object):
             self.lig_ID = 'L'+str(str(index).zfill(2))
             
             split = False
-            count = -1
+            section = None
             tmp_ff = []
             tmp_itp = []
     
             for line in lines_itp:
-                line = line.replace("opls_", f"{self.lig_ID}__")
+                line = line.replace(type_prefix, f"{self.lig_ID}__")
+                if line.strip().startswith("["):
+                    section = line.strip()
+                if section in ("[ system ]", "[ molecules ]"):
+                    continue    # only present in OpenFF .top; pymemdyn writes its own
                 if "[ defaults ]" in line:
                     # find location of defaults content
                     loc_content_of_defaults = lines_itp.index(line) + 2
@@ -475,16 +669,17 @@ class CalculateLigandParameters(object):
                         tmp_ff.append(line.split())         
                         
                 if split == True:
-                    count += 1
-                    if count == 2:# Added lstrip() to not take starting whitespace into account
-                        if line.lstrip()[0:3] != self.lig_ID: 
-                            line = line.replace(line.lstrip()[0:3], self.lig_ID)
-                        
+                    data = line.split()
+                    # molecule name = first non-comment line of [ moleculetype ]
+                    if section == "[ moleculetype ]" and data and data[0][0] not in ";[":
+                        if data[0] != self.lig_ID:
+                            line = line.replace(data[0], self.lig_ID, 1)
+
                     if f"{self.lig_ID}__" in line:
                         tmp_itp.append(line.split())
-                        if line[28:31] != self.lig_ID:
-                            line = line.replace(line[28:31], self.lig_ID)
-    
+                        if data[3] != self.lig_ID:      # residue name column of [ atoms ]
+                            line = line.replace(f" {data[3]} ", f" {self.lig_ID} ", 1)
+
                     new_itp.write(line)
     
             for i in tmp_itp:
